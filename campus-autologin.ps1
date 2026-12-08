@@ -1,8 +1,19 @@
 ﻿param(
-    [ValidateSet('Setup','Run','Status','StatusGui','Uninstall','UninstallGui')]
+    [ValidateSet('Setup','Run','Status','StatusGui','Uninstall','UninstallGui','UpdatePrompt')]
     [string]$Mode = 'Setup'
 )
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+# ==================== 版本与 GitHub 更新源配置 ====================
+$ScriptVersion     = '2.2.0'
+$ScriptUpdateDate  = '2026-12-08'
+$ScriptUpdateNotes = '新增 GitHub 更新自动提醒与客户端一键热升级；适配 Dr.COM v4.3 (803 端口) 加密认证'
+$GitHubRepoOwner   = 'HairyProgrammer'
+$GitHubRepoName    = 'campus-autologin'
+$GitHubBranch      = 'master'
+# ==================================================================
+
 $DataDir = Join-Path $env:LOCALAPPDATA 'CampusAutoLogin'
 $CredentialFile = Join-Path $DataDir 'credential.xml'
 $ConfigFile = Join-Path $DataDir 'config.json'
@@ -14,7 +25,7 @@ $DesktopDir = [Environment]::GetFolderPath('Desktop')
 $DesktopShortcut = Join-Path $DesktopDir '校园网状态.lnk'
 $LegacyShortcut = Join-Path $DesktopDir '校园网自动登录状态.lnk'
 $MutexName = 'Local\CampusAutoLogin172162533'
-$ScriptVersion = '2.1.0-port803'
+$UpdatePromptMutexName = 'Local\CampusAutoLoginUpdatePrompt'
 $WorkerVersionFile = Join-Path $DataDir 'worker.ver'
 $BaseHost = '172.16.253.3'
 $Base = "http://$BaseHost"
@@ -36,6 +47,8 @@ $script:LastRedirectHints = @{ AcIp = ''; AcName = ''; UserMac = ''; Vlan = '0' 
 function Get-AppConfig {
     $interval = 5
     $autoStart = if (Test-Path -LiteralPath $CredentialFile) { Test-Path -LiteralPath $StartupFile } else { $true }
+    $autoCheckUpdate = $true
+    $skippedHash = ''
     if (Test-Path -LiteralPath $ConfigFile) {
         try {
             $raw = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -46,12 +59,20 @@ function Get-AppConfig {
             if ($null -ne $raw.AutoStart) {
                 $autoStart = [bool]$raw.AutoStart
             }
+            if ($null -ne $raw.AutoCheckUpdate) {
+                $autoCheckUpdate = [bool]$raw.AutoCheckUpdate
+            }
+            if ($null -ne $raw.SkippedUpdateHash) {
+                $skippedHash = [string]$raw.SkippedUpdateHash
+            }
         } catch {}
     }
     return [pscustomobject]@{
-        CheckIntervalSec = $interval
-        AutoStart        = $autoStart
-        StartupInstalled = (Test-Path -LiteralPath $StartupFile)
+        CheckIntervalSec  = $interval
+        AutoStart         = $autoStart
+        AutoCheckUpdate   = $autoCheckUpdate
+        SkippedUpdateHash = $skippedHash
+        StartupInstalled  = (Test-Path -LiteralPath $StartupFile)
     }
 }
 
@@ -69,15 +90,223 @@ function Sync-StartupEntry([bool]$EnableAutoStart) {
     }
 }
 
-function Save-AppConfig([int]$IntervalSec, [bool]$AutoStart) {
+function Save-AppConfig([int]$IntervalSec, [bool]$AutoStart, [bool]$AutoCheckUpdate = $true, [string]$SkippedUpdateHash = $null) {
+    $existing = Get-AppConfig
     $safeInterval = [Math]::Max(2, [Math]::Min(3600, $IntervalSec))
+    $finalHash = if ($null -ne $SkippedUpdateHash) { $SkippedUpdateHash } else { $existing.SkippedUpdateHash }
+    if (-not (Test-Path -LiteralPath $DataDir)) {
+        [void](New-Item -ItemType Directory -Path $DataDir -Force)
+    }
     $cfgObj = [ordered]@{
-        CheckIntervalSec = $safeInterval
-        AutoStart        = $AutoStart
+        CheckIntervalSec  = $safeInterval
+        AutoStart         = $AutoStart
+        AutoCheckUpdate   = $AutoCheckUpdate
+        SkippedUpdateHash = $finalHash
     }
     $json = $cfgObj | ConvertTo-Json
     Set-Content -LiteralPath $ConfigFile -Value $json -Encoding UTF8
     Sync-StartupEntry -EnableAutoStart $AutoStart
+}
+
+function Get-NormalizedScriptText([string]$RawText) {
+    if ([string]::IsNullOrEmpty($RawText)) { return '' }
+    $clean = $RawText.TrimStart([char]0xFEFF)
+    $clean = $clean -replace "`r?`n", "`r`n"
+    return $clean.TrimEnd() + "`r`n"
+}
+
+function Get-StringSha256([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+        $hashBytes = $sha.ComputeHash($bytes)
+        return ([BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-GitHubUpdateInfo {
+    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $rawUrl1 = "https://raw.githubusercontent.com/$GitHubRepoOwner/$GitHubRepoName/$GitHubBranch/campus-autologin.ps1?t=$ts"
+    $apiUrl  = "https://api.github.com/repos/$GitHubRepoOwner/$GitHubRepoName/contents/campus-autologin.ps1?ref=$GitHubBranch"
+    $rawUrl2 = "https://github.com/$GitHubRepoOwner/$GitHubRepoName/raw/$GitHubBranch/campus-autologin.ps1?t=$ts"
+
+    $fetchedText = $null
+    $sourceUsed = ''
+
+    foreach ($useProxy in @($true, $false)) {
+        if ($null -ne $fetchedText) { break }
+        $ghHandler = New-Object System.Net.Http.HttpClientHandler
+        $ghHandler.UseProxy = $useProxy
+        $ghHandler.AllowAutoRedirect = $true
+        $ghHandler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+        $ghClient = New-Object System.Net.Http.HttpClient($ghHandler)
+        $ghClient.Timeout = [TimeSpan]::FromSeconds(8)
+        $ghClient.DefaultRequestHeaders.UserAgent.ParseAdd("CampusAutoLogin/$ScriptVersion")
+        $ghClient.DefaultRequestHeaders.CacheControl = New-Object System.Net.Http.Headers.CacheControlHeaderValue -Property @{ NoCache = $true }
+        try {
+            foreach ($candidate in @(
+                @{ Type = 'raw'; Url = $rawUrl1; Name = 'GitHub Raw' },
+                @{ Type = 'api'; Url = $apiUrl;  Name = 'GitHub API' },
+                @{ Type = 'raw'; Url = $rawUrl2; Name = 'GitHub Mirror' }
+            )) {
+                $resp = $null
+                try {
+                    $resp = $ghClient.GetAsync($candidate.Url).GetAwaiter().GetResult()
+                    if (-not $resp.IsSuccessStatusCode) { continue }
+                    $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if ($candidate.Type -eq 'api') {
+                        $jsonObj = $body | ConvertFrom-Json
+                        if ($jsonObj.content) {
+                            $b64Clean = ([string]$jsonObj.content) -replace '\s+', ''
+                            $decodedBytes = [Convert]::FromBase64String($b64Clean)
+                            $body = [Text.Encoding]::UTF8.GetString($decodedBytes)
+                        } else { continue }
+                    }
+                    if ($body -match 'Local\\CampusAutoLogin172162533' -and $body -match 'function\s+Show-StatusWindow') {
+                        $fetchedText = $body
+                        $sourceUsed = $candidate.Name
+                        break
+                    }
+                } catch {} finally {
+                    if ($null -ne $resp) { $resp.Dispose() }
+                }
+            }
+        } finally {
+            $ghClient.Dispose()
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($fetchedText)) {
+        throw '无法连接 GitHub 更新源，请检查外网连接后重试。'
+    }
+
+    $normalizedRemote = Get-NormalizedScriptText $fetchedText
+    $tokens = $null; $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($normalizedRemote, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw '远端脚本语法校验未通过，已自动拦截更新以保护本机环境。'
+    }
+
+    $remoteVer = '0.0.0'
+    $remoteDate = ''
+    $remoteNotes = '包含最新功能优化与校园网协议适配'
+    if ($normalizedRemote -match '\$ScriptVersion\s*=\s*[''"]([^''"]+)[''"]') { $remoteVer = $Matches[1].Trim() }
+    if ($normalizedRemote -match '\$ScriptUpdateDate\s*=\s*[''"]([^''"]+)[''"]') { $remoteDate = $Matches[1].Trim() }
+    if ($normalizedRemote -match '\$ScriptUpdateNotes\s*=\s*[''"]([^''"]+)[''"]') { $remoteNotes = $Matches[1].Trim() }
+
+    $localTarget = if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        $PSCommandPath
+    } else {
+        Join-Path $DataDir 'campus-autologin.ps1'
+    }
+    $localRaw = [IO.File]::ReadAllText($localTarget, [Text.Encoding]::UTF8)
+    $normalizedLocal = Get-NormalizedScriptText $localRaw
+
+    $remoteHash = Get-StringSha256 $normalizedRemote
+    $localHash  = Get-StringSha256 $normalizedLocal
+
+    $hasUpdate = $false
+    $updateKind = 'None'
+    if ($remoteVer -match '^v?(\d+(?:\.\d+){1,3})' -and $ScriptVersion -match '^v?(\d+(?:\.\d+){1,3})') {
+        $vRemoteStr = if ($remoteVer -match '^v?(\d+(?:\.\d+){1,3})') { $Matches[1] } else { '0.0.0' }
+        $vLocalStr  = if ($ScriptVersion -match '^v?(\d+(?:\.\d+){1,3})') { $Matches[1] } else { '0.0.0' }
+        $vRemote = [version]$vRemoteStr
+        $vLocal  = [version]$vLocalStr
+        if ($vRemote -gt $vLocal) {
+            $hasUpdate = $true
+            $updateKind = 'NewVersion'
+        } elseif ($vRemote -eq $vLocal -and $remoteHash -ne $localHash) {
+            $hasUpdate = $true
+            $updateKind = 'Hotfix'
+        }
+    } elseif ($remoteHash -ne $localHash) {
+        $hasUpdate = $true
+        $updateKind = 'Hotfix'
+    }
+
+    return [pscustomobject]@{
+        HasUpdate        = $hasUpdate
+        UpdateKind       = $updateKind
+        LocalVersion     = $ScriptVersion
+        RemoteVersion    = $remoteVer
+        RemoteDate       = $remoteDate
+        RemoteNotes      = $remoteNotes
+        RemoteHash       = $remoteHash
+        LocalHash        = $localHash
+        NormalizedScript = $normalizedRemote
+        Source           = $sourceUsed
+    }
+}
+
+function Install-GitHubScriptUpdate([object]$UpdateInfo) {
+    if ($null -eq $UpdateInfo -or [string]::IsNullOrWhiteSpace($UpdateInfo.NormalizedScript)) {
+        throw '更新包内容为空。'
+    }
+    if (-not (Test-Path -LiteralPath $DataDir)) {
+        [void](New-Item -ItemType Directory -Path $DataDir -Force)
+    }
+
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    $installed = Join-Path $DataDir 'campus-autologin.ps1'
+
+    if (Test-Path -LiteralPath $installed) {
+        Copy-Item -LiteralPath $installed -Destination "$installed.bak" -Force -ErrorAction SilentlyContinue
+    }
+    $tmpFile = "$installed.tmp"
+    [IO.File]::WriteAllText($tmpFile, $UpdateInfo.NormalizedScript, $utf8Bom)
+    Move-Item -LiteralPath $tmpFile -Destination $installed -Force
+
+    # If the user launched from an external folder (e.g. downloaded directory), keep it updated too
+    if ($PSCommandPath -and ($PSCommandPath -ne $installed) -and (Test-Path -LiteralPath $PSCommandPath)) {
+        try {
+            $extTmp = "$PSCommandPath.tmp"
+            [IO.File]::WriteAllText($extTmp, $UpdateInfo.NormalizedScript, $utf8Bom)
+            Move-Item -LiteralPath $extTmp -Destination $PSCommandPath -Force
+        } catch {}
+    }
+
+    # Best-effort update local README if present alongside external script
+    if ($PSCommandPath -and ($PSCommandPath -ne $installed)) {
+        try {
+            $parentDir = Split-Path -Parent $PSCommandPath
+            $readmeCandidates = @(
+                (Join-Path $parentDir 'README.md'),
+                (Join-Path $parentDir 'campus-autologin-README.md')
+            ) | Where-Object { Test-Path -LiteralPath $_ }
+            if ($readmeCandidates.Count -gt 0) {
+                $ghH = New-Object System.Net.Http.HttpClientHandler
+                $ghH.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+                $ghC = New-Object System.Net.Http.HttpClient($ghH)
+                $ghC.Timeout = [TimeSpan]::FromSeconds(5)
+                $ghC.DefaultRequestHeaders.UserAgent.ParseAdd("CampusAutoLogin/$ScriptVersion")
+                try {
+                    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                    $rmUrl = "https://raw.githubusercontent.com/$GitHubRepoOwner/$GitHubRepoName/$GitHubBranch/README.md?t=$ts"
+                    $rmResp = $ghC.GetAsync($rmUrl).GetAwaiter().GetResult()
+                    if ($rmResp.IsSuccessStatusCode) {
+                        $rmText = $rmResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                        if (-not [string]::IsNullOrWhiteSpace($rmText)) {
+                            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                            foreach ($rmPath in $readmeCandidates) {
+                                [IO.File]::WriteAllText($rmPath, $rmText, $utf8NoBom)
+                            }
+                        }
+                    }
+                    $rmResp.Dispose()
+                } finally { $ghC.Dispose() }
+            }
+        } catch {}
+    }
+
+    $cfg = Get-AppConfig
+    Save-AppConfig -IntervalSec $cfg.CheckIntervalSec -AutoStart $cfg.AutoStart -AutoCheckUpdate $cfg.AutoCheckUpdate -SkippedUpdateHash $UpdateInfo.RemoteHash
+    Write-Status "[UPD] Updated from GitHub to v$($UpdateInfo.RemoteVersion) (source=$($UpdateInfo.Source))."
+
+    if (Test-Path -LiteralPath $CredentialFile) {
+        Start-Worker -ForceRestart $true
+    }
 }
 
 function ConvertTo-Utf8Base64([string]$Text) {
@@ -204,7 +433,7 @@ function Get-PortalRuntimeConfig([string]$ClientIp, [string]$AcIp, [bool]$ForceR
         if ($null -ne $d.no_filter_accandpwd -and "$($d.no_filter_accandpwd)" -match '^\d+$') { $rt.NoFilterBase64 = [int]$d.no_filter_accandpwd }
         if ($null -ne $d.account_prefix -and "$($d.account_prefix)" -match '^\d+$') { $rt.AccountPrefix = [int]$d.account_prefix }
         if ($null -ne $d.enable_r3 -and "$($d.enable_r3)" -match '^\d+$') { $rt.EnableR3 = [int]$d.enable_r3 }
-        if ($d.rcn) { $rt.Rcn = [string]$d.rcn }
+        if ($d.rcn) { $rt.Rcn = [string]$d.Rcn }
     }
     return $rt
 }
@@ -293,7 +522,6 @@ function Submit-CampusPortalLogin([string]$AccountName, [string]$PlainPassword, 
                 $loginData.Clear()
             }
             if ($null -eq $lastReply) { continue }
-            # Retry alternate AC IP only when AC challenge failed/timed out (codes 5, 6, 998)
             $rc = [string]$lastReply.ret_code
             if ($rc -notin @('5', '6', '998')) { break }
         }
@@ -367,7 +595,6 @@ function Get-Status([int]$MaxTimeSec = 4) {
     if ($probe.Online) {
         return [pscustomobject]@{ result = 1; v46ip = ''; latencyMs = $probe.LatencyMs }
     }
-    # Supplies the current IP observed by Dr.COM kernel; its own result field is overridden by external IPv4 verification.
     $s = Get-PortalJson "$Base/drcom/chkstatus?callback=campus"
     if ($null -ne $s.ss4 -and "$($s.ss4)" -notmatch '^0+$' -and "$($s.ss4)".Length -eq 12) {
         $script:LastRedirectHints.UserMac = ([string]$s.ss4).ToLowerInvariant()
@@ -378,9 +605,9 @@ function Get-Status([int]$MaxTimeSec = 4) {
     return [pscustomobject]@{ result = 0; v46ip = [string]$s.v46ip; latencyMs = -1 }
 }
 
-function Test-WorkerRunning {
+function Test-NamedMutexHeld([string]$Name) {
     $m = $null
-    if (-not [Threading.Mutex]::TryOpenExisting($MutexName, [ref]$m)) { return $false }
+    if (-not [Threading.Mutex]::TryOpenExisting($Name, [ref]$m)) { return $false }
     $acquired = $false
     try {
         try { $acquired = $m.WaitOne(0) }
@@ -392,7 +619,14 @@ function Test-WorkerRunning {
     }
 }
 
+function Test-WorkerRunning {
+    return (Test-NamedMutexHeld $MutexName)
+}
+
 function Write-Status([string]$Message) {
+    if (-not (Test-Path -LiteralPath $DataDir)) {
+        [void](New-Item -ItemType Directory -Path $DataDir -Force)
+    }
     if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 524288) {
         Move-Item -LiteralPath $LogFile -Destination "$LogFile.old" -Force
     }
@@ -480,12 +714,13 @@ function Parse-LogEntry([string]$Line) {
     $ts = $Matches[1]
     $msg = $Matches[2].Trim()
     switch -Regex ($msg) {
-        '^(?:\[SYS\]\s*)?Worker started(?:\s*\(interval=(\d+)s,\s*autostart=(on|off)(?:,\s*portal=([^)]+))?\))?\.$' {
+        '^(?:\[SYS\]\s*)?Worker started(?:\s*\(interval=(\d+)s,\s*autostart=(on|off)(?:,\s*portal=([^,)]+))?(?:,\s*ver=([^)]+))?\))?\.$' {
             $extra = ''
             if ($Matches[1]) {
                 $autoTxt = if ($Matches[2] -eq 'on') { '开' } else { '关' }
                 $ptTxt = if ($Matches[3]) { " | 认证端：$($Matches[3])" } else { '' }
-                $extra = "（间隔 $($Matches[1]) 秒 | 开机自启：$autoTxt$ptTxt）"
+                $vrTxt = if ($Matches[4]) { " | v$($Matches[4])" } else { '' }
+                $extra = "（间隔 $($Matches[1]) 秒 | 自启：$autoTxt$ptTxt$vrTxt）"
             }
             return [pscustomobject]@{ Category = 'System'; Kind = 'sys'; Text = "$ts  [后台启动] 守护进程已启动$extra" }
         }
@@ -501,6 +736,12 @@ function Parse-LogEntry([string]$Line) {
         }
         '^\[SYS\]\s*Log cleared by user' {
             return [pscustomobject]@{ Category = 'System'; Kind = 'sys'; Text = "$ts  [日志归档] 已清空当前视图日志（旧记录归档至 status.log.old）" }
+        }
+        '^\[UPD\]\s*GitHub update available:\s*v([^\s]+)\s*\((.*)\)\.$' {
+            return [pscustomobject]@{ Category = 'System'; Kind = 'upd'; Text = "$ts  [发现更新] GitHub 发布新版本 v$($Matches[1])：$($Matches[2])" }
+        }
+        '^\[UPD\]\s*Updated from GitHub to v([^\s]+)' {
+            return [pscustomobject]@{ Category = 'System'; Kind = 'success'; Text = "$ts  [更新完成] 已从 GitHub 自动升级至 v$($Matches[1]) 并热重启后台！" }
         }
         '^(?:\[ACT\]\s*)?Manual check triggered; retry delay cleared\.$' {
             return [pscustomobject]@{ Category = 'System'; Kind = 'act'; Text = "$ts  [手动检测] 收到手动指令，立即执行连通性检查" }
@@ -621,13 +862,14 @@ if ($Mode -eq 'Status') {
     $cfg = Get-AppConfig
     $stats = Get-LogStatistics
     $jsMeta = Get-PortalJsMetadata -ForceRefresh $false
+    "Version: v$ScriptVersion ($ScriptUpdateDate)"
     try {
         $s = Get-Status -MaxTimeSec 4
         if ($s.result -eq 1) { "Portal: online (IPv4 外网正常, $($s.latencyMs)ms, 认证端口 $($jsMeta.EpHttpPort))" }
         elseif ($s.result -eq 0) { "Portal: offline (校园网待认证, IP=$($s.v46ip), 认证端口 $($jsMeta.EpHttpPort))" }
         else { 'Portal: unknown' }
     } catch { 'Portal: unreachable or invalid response (未检测到校园网或认证服务不可达)' }
-    "Worker running: $workerAlive (Interval: $($cfg.CheckIntervalSec)s)"
+    "Worker running: $workerAlive (Interval: $($cfg.CheckIntervalSec)s, AutoUpdateCheck: $($cfg.AutoCheckUpdate))"
     "Credentials configured: $($accInfo.Configured)"
     "Windows logon startup: $($cfg.StartupInstalled)"
     "Verified auto-reconnects: $($stats.ReconnectCount) (Last: $($stats.LastReconnect), Auth errors: $($stats.ErrorCount))"
@@ -661,7 +903,7 @@ if ($Mode -eq 'Run') {
         $intervalSec = $cfg.CheckIntervalSec
         $autoTag = if ($cfg.StartupInstalled) { 'on' } else { 'off' }
         $initMeta = Get-PortalJsMetadata -ForceRefresh $true
-        Write-Status "[SYS] Worker started (interval=${intervalSec}s, autostart=$autoTag, portal=${BaseHost}:$($initMeta.EpHttpPort))."
+        Write-Status "[SYS] Worker started (interval=${intervalSec}s, autostart=$autoTag, portal=${BaseHost}:$($initMeta.EpHttpPort), ver=$ScriptVersion)."
 
         $startedAt = [DateTime]::Now
         $sessionReconnects = 0
@@ -669,6 +911,8 @@ if ($Mode -eq 'Run') {
         $nextAttempt = [DateTime]::MinValue
         $lastState = ''
         $heartbeat = [DateTime]::Now.AddMinutes(10)
+        # First silent GitHub update check 2 minutes after start, then every 12 hours while online
+        $nextUpdateCheck = [DateTime]::Now.AddMinutes(2)
         $credentialVersion = (Get-Item -LiteralPath $CredentialFile).LastWriteTimeUtc
         $configVersion = if (Test-Path -LiteralPath $ConfigFile) { (Get-Item -LiteralPath $ConfigFile).LastWriteTimeUtc } else { [DateTime]::MinValue }
 
@@ -716,6 +960,23 @@ if ($Mode -eq 'Run') {
                         Write-Status "[NET] Online (ip=$ipTag, latency=$($status.latencyMs)ms)."
                     }
                     $lastState = 'online'; $failures = 0; $nextAttempt = [DateTime]::MinValue
+
+                    # Low-frequency background GitHub update check (never blocks reconnect loop!)
+                    if ($cfg.AutoCheckUpdate -and ([DateTime]::Now -ge $nextUpdateCheck)) {
+                        $nextUpdateCheck = [DateTime]::Now.AddHours(12)
+                        try {
+                            $upd = Get-GitHubUpdateInfo
+                            $latestCfg = Get-AppConfig
+                            if ($upd.HasUpdate -and ($upd.RemoteHash -ne $latestCfg.SkippedUpdateHash) -and (-not (Test-NamedMutexHeld $UpdatePromptMutexName))) {
+                                Write-Status "[UPD] GitHub update available: v$($upd.RemoteVersion) ($($upd.RemoteNotes))."
+                                Save-AppConfig -IntervalSec $latestCfg.CheckIntervalSec -AutoStart $latestCfg.AutoStart -AutoCheckUpdate $latestCfg.AutoCheckUpdate -SkippedUpdateHash $upd.RemoteHash
+                                $configVersion = (Get-Item -LiteralPath $ConfigFile).LastWriteTimeUtc
+                                $installedPath = Join-Path $DataDir 'campus-autologin.ps1'
+                                if (-not (Test-Path -LiteralPath $installedPath)) { $installedPath = $PSCommandPath }
+                                Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode UpdatePrompt' -f $installedPath)
+                            }
+                        } catch {}
+                    }
                 } elseif ($status.result -eq 0 -and [DateTime]::Now -ge $nextAttempt) {
                     $ip = [string]$status.v46ip
                     $ethernet = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
@@ -769,7 +1030,6 @@ if ($Mode -eq 'Run') {
                     }
                 }
             } catch {
-                # No raw errors: HTTP exceptions may contain request details.
                 if ($lastState -ne 'unavailable') {
                     $ethNow = Get-CampusEthernetIps
                     $why = if ($ethNow.Count -eq 0) { '未检测到 172.19.* 有线网卡连接' } else { '认证服务暂不可达' }
@@ -800,6 +1060,95 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 
+function Invoke-InteractiveUpdateFlow([object]$PreloadedInfo = $null, [bool]$SilentIfUpToDate = $false) {
+    $updInfo = $PreloadedInfo
+    if ($null -eq $updInfo) {
+        try {
+            $updInfo = Get-GitHubUpdateInfo
+        } catch {
+            if (-not $SilentIfUpToDate) {
+                [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, '检查更新失败', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+            }
+            return $false
+        }
+    }
+    if (-not $updInfo.HasUpdate) {
+        if (-not $SilentIfUpToDate) {
+            [void][Windows.Forms.MessageBox]::Show(
+                "当前已是最新版本（v$ScriptVersion）。`r`n更新源：$($updInfo.Source) ($GitHubRepoOwner/$GitHubRepoName)",
+                '检查更新',
+                [Windows.Forms.MessageBoxButtons]::OK,
+                [Windows.Forms.MessageBoxIcon]::Information
+            )
+        }
+        return $false
+    }
+
+    $titleLabel = if ($updInfo.UpdateKind -eq 'Hotfix') { "v$($updInfo.RemoteVersion) 最新热修复提交" } else { "v$($updInfo.RemoteVersion)" }
+    $datePart = if ($updInfo.RemoteDate) { "（$($updInfo.RemoteDate)）" } else { '' }
+    $promptMsg = "发现 GitHub 新版本：$titleLabel$datePart`r`n当前本机版本：v$($updInfo.LocalVersion)`r`n`r`n更新内容：`r`n$($updInfo.RemoteNotes)`r`n`r`n是否立即一键下载并自动热更新？（无需重输密码，不影响当前联网）"
+    $choice = [Windows.Forms.MessageBox]::Show(
+        $promptMsg,
+        '发现新版本 — 校园网自动重连',
+        [Windows.Forms.MessageBoxButtons]::YesNo,
+        [Windows.Forms.MessageBoxIcon]::Information
+    )
+    if ($choice -ne [Windows.Forms.DialogResult]::Yes) {
+        $curCfg = Get-AppConfig
+        Save-AppConfig -IntervalSec $curCfg.CheckIntervalSec -AutoStart $curCfg.AutoStart -AutoCheckUpdate $curCfg.AutoCheckUpdate -SkippedUpdateHash $updInfo.RemoteHash
+        return $false
+    }
+
+    try {
+        Install-GitHubScriptUpdate -UpdateInfo $updInfo
+        [void][Windows.Forms.MessageBox]::Show(
+            "已成功更新至 $titleLabel！`r`n后台守护进程正在自动热切换至新版本，原有账号密码与设置均已保留。",
+            '更新完成',
+            [Windows.Forms.MessageBoxButtons]::OK,
+            [Windows.Forms.MessageBoxIcon]::Information
+        )
+        return $true
+    } catch {
+        [void][Windows.Forms.MessageBox]::Show(
+            "自动更新未完成：$($_.Exception.Message)`r`n本机原有版本未受影响。",
+            '更新失败',
+            [Windows.Forms.MessageBoxButtons]::OK,
+            [Windows.Forms.MessageBoxIcon]::Error
+        )
+        return $false
+    }
+}
+
+if ($Mode -eq 'UpdatePrompt') {
+    $pm = New-Object Threading.Mutex($false, $UpdatePromptMutexName)
+    $gotPm = $false
+    try {
+        try { $gotPm = $pm.WaitOne(0) } catch [Threading.AbandonedMutexException] { $gotPm = $true }
+        if (-not $gotPm) { exit }
+        $info = $null
+        try { $info = Get-GitHubUpdateInfo } catch { exit }
+        if (-not $info.HasUpdate) { exit }
+
+        # Show non-intrusive system tray notification balloon first
+        $tray = New-Object Windows.Forms.NotifyIcon
+        try {
+            $tray.Icon = [Drawing.SystemIcons]::Information
+            $tray.BalloonTipTitle = "校园网自动重连发现新版本 v$($info.RemoteVersion)"
+            $tray.BalloonTipText = "$($info.RemoteNotes)`r`n可在弹窗中点击「是」一键自动热更新。"
+            $tray.Visible = $true
+            $tray.ShowBalloonTip(6000)
+            [void](Invoke-InteractiveUpdateFlow -PreloadedInfo $info -SilentIfUpToDate $true)
+        } finally {
+            $tray.Visible = $false
+            $tray.Dispose()
+        }
+    } finally {
+        if ($gotPm) { try { $pm.ReleaseMutex() } catch {} }
+        $pm.Dispose()
+    }
+    exit
+}
+
 if ($Mode -eq 'UninstallGui') {
     $ans = [Windows.Forms.MessageBox]::Show(
         "确定停用校园网自动重连吗？`r`n`r`n将执行：`r`n1. 停止后台守护进程`r`n2. 取消开机自动启动`r`n3. 清除本机保存的账号密码（保留历史日志）",
@@ -821,7 +1170,7 @@ if ($Mode -eq 'UninstallGui') {
 
 function Show-StatusWindow {
     $sForm = New-Object Windows.Forms.Form
-    $sForm.Text = '校园网状态与日志'
+    $sForm.Text = "校园网状态与日志 v$ScriptVersion"
     $sForm.ClientSize = New-Object Drawing.Size(710, 520)
     $sForm.MinimumSize = New-Object Drawing.Size(680, 480)
     $sForm.StartPosition = 'CenterScreen'
@@ -870,6 +1219,13 @@ function Show-StatusWindow {
     [void]$cmbLimit.Items.AddRange(@('最近 100 条', '最近 300 条', '全部记录'))
     $cmbLimit.SelectedIndex = 0
     $sForm.Controls.Add($cmbLimit)
+
+    $btnCheckUpdate = New-Object Windows.Forms.Button
+    $btnCheckUpdate.Text = '检查更新'
+    $btnCheckUpdate.Location = New-Object Drawing.Point(456, 163)
+    $btnCheckUpdate.Size = New-Object Drawing.Size(142, 27)
+    $btnCheckUpdate.Anchor = 'Top,Right'
+    $sForm.Controls.Add($btnCheckUpdate)
 
     $chkAuto = New-Object Windows.Forms.CheckBox
     $chkAuto.Text = '自动刷新'
@@ -933,6 +1289,8 @@ function Show-StatusWindow {
     $sForm.Controls.Add($btnStop)
 
     $script:lastLogKey = ''
+    $script:cachedRemoteUpdate = $null
+    $script:isOnlineNow = $false
     $fontRegular = New-Object Drawing.Font('Microsoft YaHei UI', 9, [Drawing.FontStyle]::Regular)
     $fontBold    = New-Object Drawing.Font('Microsoft YaHei UI', 9, [Drawing.FontStyle]::Bold)
 
@@ -942,6 +1300,7 @@ function Show-StatusWindow {
             'success' { return [Drawing.Color]::FromArgb(18, 125, 45) }
             'online'  { return [Drawing.Color]::FromArgb(30, 115, 70) }
             'auth'    { return [Drawing.Color]::FromArgb(20, 95, 175) }
+            'upd'     { return [Drawing.Color]::FromArgb(115, 35, 165) }
             'warn'    { return [Drawing.Color]::FromArgb(185, 95, 0) }
             'error'   { return [Drawing.Color]::FromArgb(185, 30, 30) }
             'sys'     { return [Drawing.Color]::FromArgb(55, 75, 130) }
@@ -996,7 +1355,7 @@ function Show-StatusWindow {
                     $logBox.SelectionStart = $logBox.TextLength
                     $logBox.SelectionLength = 0
                     $logBox.SelectionColor = (& $getKindColor $item.Kind)
-                    $logBox.SelectionFont = if ($item.Kind -in @('success', 'error')) { $fontBold } else { $fontRegular }
+                    $logBox.SelectionFont = if ($item.Kind -in @('success', 'error', 'upd')) { $fontBold } else { $fontRegular }
                     $prefix = if ($i -gt 0) { "`r`n" } else { '' }
                     $logBox.AppendText($prefix + $item.Text)
                 }
@@ -1014,7 +1373,7 @@ function Show-StatusWindow {
         $cfg = Get-AppConfig
         $autoTxt = if ($cfg.StartupInstalled) { '已开启' } else { '已关闭' }
         if ($alive) {
-            $verNote = if ((Get-RunningWorkerVersion) -ne $ScriptVersion) { '（正在热切换至新版 803 端口进程...）' } else { '' }
+            $verNote = if ((Get-RunningWorkerVersion) -ne $ScriptVersion) { '（正在热切换至新版守护进程...）' } else { '' }
             $lblWorker.Text = "后台守护：运行中$verNote  |  检测间隔：$($cfg.CheckIntervalSec) 秒  |  开机自启：$autoTxt"
             $lblWorker.ForeColor = [Drawing.Color]::FromArgb(20, 120, 40)
         } else {
@@ -1024,10 +1383,10 @@ function Show-StatusWindow {
 
         $acc = Get-SavedAccountInfo
         if ($acc.Configured) {
-            $lblConfig.Text = "账号配置：$($acc.BaseAccount)  |  运营商：$($acc.CarrierText)"
+            $lblConfig.Text = "账号配置：$($acc.BaseAccount)  |  运营商：$($acc.CarrierText)  |  当前版本：v$ScriptVersion"
             $lblConfig.ForeColor = [Drawing.Color]::FromArgb(30, 30, 30)
         } else {
-            $lblConfig.Text = '账号配置：尚未保存账号密码（请点击下方「账号设置」）'
+            $lblConfig.Text = "账号配置：尚未保存账号密码（请点击下方「账号设置」） |  版本：v$ScriptVersion"
             $lblConfig.ForeColor = [Drawing.Color]::FromArgb(160, 90, 0)
         }
 
@@ -1046,6 +1405,7 @@ function Show-StatusWindow {
             $s = Get-Status -MaxTimeSec 3
             $jsMeta = Get-PortalJsMetadata -ForceRefresh $false
             if ($s.result -eq 1) {
+                $script:isOnlineNow = $true
                 $lblNet.Text = "外网状态：已联网（IPv4 正常，探测延迟 $($s.latencyMs)ms）"
                 $lblNet.ForeColor = [Drawing.Color]::FromArgb(20, 120, 40)
                 $ethIps = Get-CampusEthernetIps
@@ -1055,16 +1415,25 @@ function Show-StatusWindow {
                     $lblCampus.Text = '校园网络：外网已通（当前非 172.19.* 有线网段）'
                 }
             } else {
+                $script:isOnlineNow = $false
                 $lblNet.Text = '外网状态：未联网（待登录或认证已过期）'
                 $lblNet.ForeColor = [Drawing.Color]::FromArgb(180, 40, 40)
                 $lblCampus.Text = "校园网络：已到达校园网认证端（识别 IP：$($s.v46ip)  |  认证端口：$($jsMeta.EpHttpPort)）"
             }
         } catch {
+            $script:isOnlineNow = $false
             $lblNet.Text = '外网状态：未联网'
             $lblNet.ForeColor = [Drawing.Color]::FromArgb(180, 40, 40)
             $lblCampus.Text = '校园网络：未检测到认证服务（请检查网线）'
         }
         & $updateLocalInfo -ForceLog $false
+    }
+
+    $relaunchStatusGui = {
+        $target = Join-Path $DataDir 'campus-autologin.ps1'
+        if (-not (Test-Path -LiteralPath $target)) { $target = $PSCommandPath }
+        Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Mode StatusGui' -f $target)
+        $sForm.Close()
     }
 
     $timer = New-Object Windows.Forms.Timer
@@ -1073,8 +1442,57 @@ function Show-StatusWindow {
         if ($chkAuto.Checked) { & $updateLocalInfo -ForceLog $false }
     })
 
+    # One-shot startup update check 1.2s after window opens (only when online and AutoCheckUpdate is enabled)
+    $startupUpdTimer = New-Object Windows.Forms.Timer
+    $startupUpdTimer.Interval = 1200
+    $startupUpdTimer.Add_Tick({
+        $startupUpdTimer.Stop()
+        $cfgNow = Get-AppConfig
+        if ($script:isOnlineNow -and $cfgNow.AutoCheckUpdate) {
+            try {
+                $uInfo = Get-GitHubUpdateInfo
+                if ($uInfo.HasUpdate) {
+                    $script:cachedRemoteUpdate = $uInfo
+                    $btnCheckUpdate.Text = "一键更新 v$($uInfo.RemoteVersion)"
+                    $btnCheckUpdate.BackColor = [Drawing.Color]::FromArgb(225, 245, 230)
+                    $btnCheckUpdate.ForeColor = [Drawing.Color]::FromArgb(15, 110, 40)
+                    $btnCheckUpdate.Font = $fontBold
+                    if ($uInfo.RemoteHash -ne $cfgNow.SkippedUpdateHash) {
+                        if (Invoke-InteractiveUpdateFlow -PreloadedInfo $uInfo -SilentIfUpToDate $true) {
+                            & $relaunchStatusGui
+                        }
+                    }
+                }
+            } catch {}
+        }
+    })
+
     $cmbFilter.Add_SelectedIndexChanged({ & $renderLogs -ForceRender $true })
     $cmbLimit.Add_SelectedIndexChanged({ & $renderLogs -ForceRender $true })
+
+    $btnCheckUpdate.Add_Click({
+        $origText = $btnCheckUpdate.Text
+        $btnCheckUpdate.Enabled = $false
+        $btnCheckUpdate.Text = '正在检查...'
+        $sForm.Refresh()
+        try {
+            $pre = $script:cachedRemoteUpdate
+            $script:cachedRemoteUpdate = $null
+            if (Invoke-InteractiveUpdateFlow -PreloadedInfo $pre -SilentIfUpToDate $false) {
+                & $relaunchStatusGui
+                return
+            }
+            $btnCheckUpdate.Text = '检查更新'
+            $btnCheckUpdate.UseVisualStyleBackColor = $true
+            $btnCheckUpdate.ForeColor = [Drawing.SystemColors]::ControlText
+            $btnCheckUpdate.Font = $fontRegular
+        } finally {
+            if (-not $sForm.IsDisposed) {
+                $btnCheckUpdate.Enabled = $true
+                if ($btnCheckUpdate.Text -eq '正在检查...') { $btnCheckUpdate.Text = $origText }
+            }
+        }
+    })
 
     $sForm.Add_Shown({
         if ((Test-Path -LiteralPath $CredentialFile) -and (Test-WorkerRunning) -and ((Get-RunningWorkerVersion) -ne $ScriptVersion)) {
@@ -1083,10 +1501,13 @@ function Show-StatusWindow {
         & $updateLocalInfo -ForceLog $true
         & $probeNetworkNow
         $timer.Start()
+        $startupUpdTimer.Start()
     })
     $sForm.Add_FormClosed({
         $timer.Stop()
         $timer.Dispose()
+        $startupUpdTimer.Stop()
+        $startupUpdTimer.Dispose()
         $fontRegular.Dispose()
         $fontBold.Dispose()
     })
@@ -1164,8 +1585,8 @@ function Show-StatusWindow {
 
 function Show-SetupWindow([bool]$OpenedFromStatus = $false) {
     $form = New-Object Windows.Forms.Form
-    $form.Text = '校园网自动重连设置'
-    $form.ClientSize = New-Object Drawing.Size(476, 424)
+    $form.Text = "校园网自动重连设置 v$ScriptVersion"
+    $form.ClientSize = New-Object Drawing.Size(476, 452)
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedDialog'
     $form.MaximizeBox = $false
@@ -1300,48 +1721,62 @@ function Show-SetupWindow([bool]$OpenedFromStatus = $false) {
 
     $chkAutoStart = New-Object Windows.Forms.CheckBox
     $chkAutoStart.Text = '开机自动启动（登录 Windows 后自动在后台运行）'
-    $chkAutoStart.Location = New-Object Drawing.Point(18, 272)
+    $chkAutoStart.Location = New-Object Drawing.Point(18, 270)
     $chkAutoStart.Size = New-Object Drawing.Size(440, 24)
     $chkAutoStart.Checked = $curCfg.AutoStart
     $form.Controls.Add($chkAutoStart)
 
+    $chkAutoUpdate = New-Object Windows.Forms.CheckBox
+    $chkAutoUpdate.Text = 'GitHub 有新版本时自动提醒（支持客户端内一键热更新）'
+    $chkAutoUpdate.Location = New-Object Drawing.Point(18, 298)
+    $chkAutoUpdate.Size = New-Object Drawing.Size(440, 24)
+    $chkAutoUpdate.Checked = $curCfg.AutoCheckUpdate
+    $form.Controls.Add($chkAutoUpdate)
+
     $chkDesktop = New-Object Windows.Forms.CheckBox
     $chkDesktop.Text = '创建桌面快捷方式「校园网状态」（方便随时查看日志与状态）'
-    $chkDesktop.Location = New-Object Drawing.Point(18, 302)
+    $chkDesktop.Location = New-Object Drawing.Point(18, 326)
     $chkDesktop.Size = New-Object Drawing.Size(440, 24)
     $chkDesktop.Checked = $true
     $form.Controls.Add($chkDesktop)
 
     $lblSafe = New-Object Windows.Forms.Label
     $lblSafe.Text = '密码经 Windows 加密保存在本机；修改间隔与自启设置立即生效。'
-    $lblSafe.Location = New-Object Drawing.Point(18, 334)
+    $lblSafe.Location = New-Object Drawing.Point(18, 358)
     $lblSafe.Size = New-Object Drawing.Size(440, 22)
     $lblSafe.ForeColor = [Drawing.Color]::DimGray
     $form.Controls.Add($lblSafe)
 
     $btnStatus = New-Object Windows.Forms.Button
     $btnStatus.Text = '状态与日志'
-    $btnStatus.Location = New-Object Drawing.Point(18, 370)
-    $btnStatus.Size = New-Object Drawing.Size(116, 36)
+    $btnStatus.Location = New-Object Drawing.Point(18, 394)
+    $btnStatus.Size = New-Object Drawing.Size(106, 36)
     $form.Controls.Add($btnStatus)
+
+    $btnCheckUpd = New-Object Windows.Forms.Button
+    $btnCheckUpd.Text = '检查更新'
+    $btnCheckUpd.Location = New-Object Drawing.Point(132, 394)
+    $btnCheckUpd.Size = New-Object Drawing.Size(96, 36)
+    $form.Controls.Add($btnCheckUpd)
 
     $btnDisable = New-Object Windows.Forms.Button
     $btnDisable.Text = '停用'
-    $btnDisable.Location = New-Object Drawing.Point(142, 370)
-    $btnDisable.Size = New-Object Drawing.Size(96, 36)
+    $btnDisable.Location = New-Object Drawing.Point(236, 394)
+    $btnDisable.Size = New-Object Drawing.Size(76, 36)
     $form.Controls.Add($btnDisable)
 
     $save = New-Object Windows.Forms.Button
     $save.Text = '保存并启用'
-    $save.Location = New-Object Drawing.Point(316, 370)
-    $save.Size = New-Object Drawing.Size(142, 36)
+    $save.Location = New-Object Drawing.Point(320, 394)
+    $save.Size = New-Object Drawing.Size(138, 36)
     $save.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9, [Drawing.FontStyle]::Bold)
     $form.Controls.Add($save)
     $form.AcceptButton = $save
 
     $user.TabIndex = 0; $pass.TabIndex = 1; $chkShowPass.TabIndex = 2
     $carrier.TabIndex = 3; $cmbInterval.TabIndex = 4; $chkAutoStart.TabIndex = 5
-    $chkDesktop.TabIndex = 6; $save.TabIndex = 7; $btnStatus.TabIndex = 8; $btnDisable.TabIndex = 9
+    $chkAutoUpdate.TabIndex = 6; $chkDesktop.TabIndex = 7; $save.TabIndex = 8
+    $btnStatus.TabIndex = 9; $btnCheckUpd.TabIndex = 10; $btnDisable.TabIndex = 11
 
     $form.Add_Shown({
         if ([string]::IsNullOrWhiteSpace($user.Text)) { $user.Select() } else { $pass.Select() }
@@ -1355,6 +1790,28 @@ function Show-SetupWindow([bool]$OpenedFromStatus = $false) {
             Show-StatusWindow
             & $refreshBanner
             $form.Show()
+        }
+    })
+
+    $btnCheckUpd.Add_Click({
+        $btnCheckUpd.Enabled = $false
+        $btnCheckUpd.Text = '检查中...'
+        $form.Refresh()
+        try {
+            if (Invoke-InteractiveUpdateFlow -PreloadedInfo $null -SilentIfUpToDate $false) {
+                $target = Join-Path $DataDir 'campus-autologin.ps1'
+                if (-not (Test-Path -LiteralPath $target)) { $target = $PSCommandPath }
+                if (-not $OpenedFromStatus) {
+                    Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Mode Setup' -f $target)
+                }
+                $form.Close()
+                return
+            }
+        } finally {
+            if (-not $form.IsDisposed) {
+                $btnCheckUpd.Enabled = $true
+                $btnCheckUpd.Text = '检查更新'
+            }
         }
     })
 
@@ -1418,7 +1875,8 @@ function Show-SetupWindow([bool]$OpenedFromStatus = $false) {
 
             $chosenInterval = $IntervalPresets[$cmbInterval.SelectedIndex]
             $enableAuto = $chkAutoStart.Checked
-            Save-AppConfig -IntervalSec $chosenInterval -AutoStart $enableAuto
+            $enableUpd  = $chkAutoUpdate.Checked
+            Save-AppConfig -IntervalSec $chosenInterval -AutoStart $enableAuto -AutoCheckUpdate $enableUpd
             Install-LauncherFiles -CreateDesktopShortcut $chkDesktop.Checked
 
             if (Test-Path -LiteralPath $StopFile) { Remove-Item -LiteralPath $StopFile -Force -ErrorAction SilentlyContinue }
