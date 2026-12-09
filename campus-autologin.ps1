@@ -6,9 +6,9 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # ==================== 版本与 GitHub 更新源配置 ====================
-$ScriptVersion     = '2.2.0'
-$ScriptUpdateDate  = '2026-12-08'
-$ScriptUpdateNotes = '新增 GitHub 更新自动提醒与客户端一键热升级；适配 Dr.COM v4.3 (803 端口) 加密认证'
+$ScriptVersion     = '2.2.1'
+$ScriptUpdateDate  = '2026-12-09'
+$ScriptUpdateNotes = '修复断网重定向网址/AC参数(172.16.253.1)动态识别与后台守护脚本热重载，避免旧进程驻留锁死旧接口'
 $GitHubRepoOwner   = 'HairyProgrammer'
 $GitHubRepoName    = 'campus-autologin'
 $GitHubBranch      = 'master'
@@ -30,6 +30,7 @@ $WorkerVersionFile = Join-Path $DataDir 'worker.ver'
 $BaseHost = '172.16.253.3'
 $Base = "http://$BaseHost"
 $DefaultPortalPort = 803
+$DefaultAcIp = '172.16.253.1'
 $IntervalPresets = @(3, 5, 10, 15, 30, 60)
 
 Add-Type -AssemblyName System.Net.Http
@@ -40,9 +41,11 @@ $handler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.Dec
 $client = New-Object System.Net.Http.HttpClient($handler)
 $client.Timeout = [TimeSpan]::FromSeconds(8)
 
+$script:DynamicBaseHost = $BaseHost
+$script:DynamicBase = $Base
 $script:CachedJsMeta = $null
 $script:CachedJsMetaAt = [DateTime]::MinValue
-$script:LastRedirectHints = @{ AcIp = ''; AcName = ''; UserMac = ''; Vlan = '0' }
+$script:LastRedirectHints = @{ UserIp = ''; AcIp = ''; AcName = ''; UserMac = ''; Vlan = '0' }
 
 function Get-AppConfig {
     $interval = 5
@@ -345,25 +348,53 @@ function Get-PortalJson([string]$Url) {
 
 function Update-RedirectHintsFromText([string]$Text) {
     if ([string]::IsNullOrWhiteSpace($Text)) { return }
-    if ($Text -match '(?:wlanacip|acip|nasip)=([0-9]{1,3}(?:\.[0-9]{1,3}){3})') {
+    if ($Text -match 'https?://([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[A-Za-z0-9.\-]+\.ahu\.edu\.cn)(?::\d+)?/(?:a\d+\.htm|eportal|index\.htm)') {
+        $detectedHost = $Matches[1]
+        if ($detectedHost -ne $script:DynamicBaseHost) {
+            $script:DynamicBaseHost = $detectedHost
+            $script:DynamicBase = "http://$detectedHost"
+            $script:CachedJsMeta = $null
+        }
+    }
+    if ($Text -match '(?:wlanuserip|userip|wlan_user_ip)=([0-9]{1,3}(?:\.[0-9]{1,3}){3})') {
+        $script:LastRedirectHints.UserIp = $Matches[1]
+    }
+    if ($Text -match '(?:wlanacip|acip|switchip|nasip|nas-ip)=([0-9]{1,3}(?:\.[0-9]{1,3}){3})') {
         $script:LastRedirectHints.AcIp = $Matches[1]
     }
-    if ($Text -match '(?:wlanacname|sysname|nasname)=([^&"''\s<>]+)') {
+    if ($Text -match '(?:wlanacname|sysname|nasname|nas-name)=([^&"''\s<>]*)') {
         $script:LastRedirectHints.AcName = [Uri]::UnescapeDataString($Matches[1])
     }
     if ($Text -match '(?:wlanusermac|usermac|mac)=([0-9A-Fa-f:\-]{12,17})') {
-        $script:LastRedirectHints.UserMac = ($Matches[1] -replace '[:\-]','').ToLowerInvariant()
+        $cleanMac = ($Matches[1] -replace '[:\-]','').ToLowerInvariant()
+        if ($cleanMac -notmatch '^0+$') { $script:LastRedirectHints.UserMac = $cleanMac }
     }
     if ($Text -match '(?:vlanid|vlan)=(\d{1,4})') {
         $script:LastRedirectHints.Vlan = $Matches[1]
     }
 }
 
+function Get-CampusEthernetMac([string]$TargetIp = '') {
+    $nics = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+        Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -eq 'Ethernet' })
+    foreach ($nic in $nics) {
+        $ips = @($nic.GetIPProperties().UnicastAddresses | ForEach-Object { $_.Address.ToString() })
+        if ([string]::IsNullOrWhiteSpace($TargetIp) -or ($ips -contains $TargetIp)) {
+            $mac = ($nic.GetPhysicalAddress().ToString() -replace '[^0-9A-Fa-f]','').ToLowerInvariant()
+            if ($mac.Length -eq 12 -and $mac -notmatch '^0+$') { return $mac }
+        }
+    }
+    return ''
+}
+
 function Get-PortalJsMetadata([bool]$ForceRefresh = $false) {
     if ((-not $ForceRefresh) -and ($null -ne $script:CachedJsMeta) -and (([DateTime]::Now - $script:CachedJsMetaAt).TotalMinutes -lt 30)) {
         return $script:CachedJsMeta
     }
+    $activeBase = $script:DynamicBase
     $meta = [pscustomobject]@{
+        PortalBase      = $activeBase
+        PortalHost      = $script:DynamicBaseHost
         EpHttpPort      = $DefaultPortalPort
         PageDataEncrypt = '1'
         EncryptionType  = '1'
@@ -371,7 +402,7 @@ function Get-PortalJsMetadata([bool]$ForceRefresh = $false) {
         JsVersion       = '4.2.1'
     }
     try {
-        $rootResp = $client.GetAsync("$Base/").GetAwaiter().GetResult()
+        $rootResp = $client.GetAsync("$activeBase/").GetAwaiter().GetResult()
         $jsRel = 'a41.js'
         try {
             $rootHtml = $rootResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
@@ -380,7 +411,7 @@ function Get-PortalJsMetadata([bool]$ForceRefresh = $false) {
             }
         } finally { $rootResp.Dispose() }
 
-        $jsResp = $client.GetAsync("$Base/$jsRel").GetAwaiter().GetResult()
+        $jsResp = $client.GetAsync("$activeBase/$jsRel").GetAwaiter().GetResult()
         try {
             $jsBytes = $jsResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
             $jsText = [Text.Encoding]::ASCII.GetString($jsBytes)
@@ -406,7 +437,10 @@ function Get-PortalJsMetadata([bool]$ForceRefresh = $false) {
 function Get-PortalRuntimeConfig([string]$ClientIp, [string]$AcIp, [bool]$ForceRefresh = $false) {
     $jsMeta = Get-PortalJsMetadata -ForceRefresh $ForceRefresh
     $port = $jsMeta.EpHttpPort
+    $activeBase = $jsMeta.PortalBase
     $rt = [pscustomobject]@{
+        PortalBase      = $activeBase
+        PortalHost      = $jsMeta.PortalHost
         EpHttpPort      = $port
         PageDataEncrypt = $jsMeta.PageDataEncrypt
         EncryptionType  = $jsMeta.EncryptionType
@@ -420,10 +454,11 @@ function Get-PortalRuntimeConfig([string]$ClientIp, [string]$AcIp, [bool]$ForceR
         EnableR3        = 0
         Rcn             = ''
     }
+    $effAc = if (-not [string]::IsNullOrWhiteSpace($AcIp)) { $AcIp } else { $DefaultAcIp }
     $ipB64 = ConvertTo-Utf8Base64 $ClientIp
-    $acB64 = ConvertTo-Utf8Base64 $AcIp
+    $acB64 = ConvertTo-Utf8Base64 $effAc
     $vRand = Get-Random -Minimum 500 -Maximum 10499
-    $cfgUrl = "${Base}:${port}/eportal/portal/page/loadConfig?callback=dr1001&program_index=&wlan_vlan_id=0&wlan_user_ip=$([Uri]::EscapeDataString($ipB64))&wlan_user_ipv6=&wlan_user_ssid=&wlan_user_areaid=&wlan_ac_ip=$([Uri]::EscapeDataString($acB64))&wlan_ap_mac=000000000000&gw_id=000000000000&jsVersion=$($jsMeta.JsVersion)&v=$vRand&lang=zh"
+    $cfgUrl = "${activeBase}:${port}/eportal/portal/page/loadConfig?callback=dr1001&program_index=&wlan_vlan_id=0&wlan_user_ip=$([Uri]::EscapeDataString($ipB64))&wlan_user_ipv6=&wlan_user_ssid=&wlan_user_areaid=&wlan_ac_ip=$([Uri]::EscapeDataString($acB64))&wlan_ap_mac=000000000000&gw_id=000000000000&jsVersion=$($jsMeta.JsVersion)&v=$vRand&lang=zh"
     $cfgJson = Get-PortalJson $cfgUrl
     if ($null -ne $cfgJson -and $null -ne $cfgJson.data) {
         $d = $cfgJson.data
@@ -433,13 +468,14 @@ function Get-PortalRuntimeConfig([string]$ClientIp, [string]$AcIp, [bool]$ForceR
         if ($null -ne $d.no_filter_accandpwd -and "$($d.no_filter_accandpwd)" -match '^\d+$') { $rt.NoFilterBase64 = [int]$d.no_filter_accandpwd }
         if ($null -ne $d.account_prefix -and "$($d.account_prefix)" -match '^\d+$') { $rt.AccountPrefix = [int]$d.account_prefix }
         if ($null -ne $d.enable_r3 -and "$($d.enable_r3)" -match '^\d+$') { $rt.EnableR3 = [int]$d.enable_r3 }
-        if ($d.rcn) { $rt.Rcn = [string]$d.Rcn }
+        if ($d.rcn) { $rt.Rcn = [string]$d.rcn }
     }
     return $rt
 }
 
 function Invoke-PortalApiRequest([object]$RuntimeCfg, [string]$EndpointName, [System.Collections.IDictionary]$DataParams, [string]$ClientIp) {
     $port = $RuntimeCfg.EpHttpPort
+    $activeBase = if ($RuntimeCfg.PortalBase) { $RuntimeCfg.PortalBase } else { $script:DynamicBase }
     $ordered = [ordered]@{ callback = 'dr1003' }
     foreach ($kv in $DataParams.GetEnumerator()) {
         $ordered[[string]$kv.Key] = [string]$kv.Value
@@ -465,7 +501,7 @@ function Invoke-PortalApiRequest([object]$RuntimeCfg, [string]$EndpointName, [Sy
     $queryParts.Add('v=' + (Get-Random -Minimum 500 -Maximum 10499))
     $queryParts.Add('lang=zh')
 
-    $fullUrl = "${Base}:${port}/eportal/portal/${EndpointName}?" + ($queryParts -join '&')
+    $fullUrl = "${activeBase}:${port}/eportal/portal/${EndpointName}?" + ($queryParts -join '&')
     try {
         return Get-PortalJson $fullUrl
     } finally {
@@ -484,16 +520,28 @@ function Submit-CampusPortalLogin([string]$AccountName, [string]$PlainPassword, 
     $encodedAcc = if ($rt.NoFilterBase64 -eq 1) { ConvertTo-Utf8Base64 $wireAccount } else { $wireAccount }
     $encodedPwd = if ($rt.NoFilterBase64 -eq 1) { ConvertTo-Utf8Base64 $PlainPassword } else { $PlainPassword }
 
+    # Prioritize live captive-portal redirected wlanacip, then AHU wired BRAS 172.16.253.1, then empty / 11.11.11.11
     $acCandidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($hintAcIp)) { $acCandidates.Add($hintAcIp) }
+    if (-not $acCandidates.Contains($DefaultAcIp)) { $acCandidates.Add($DefaultAcIp) }
     if (-not $acCandidates.Contains('')) { $acCandidates.Add('') }
     if (-not $acCandidates.Contains('11.11.11.11')) { $acCandidates.Add('11.11.11.11') }
 
+    $ethMac = Get-CampusEthernetMac -TargetIp $ClientIp
+    $macVal = if (-not [string]::IsNullOrWhiteSpace($script:LastRedirectHints.UserMac)) {
+        $script:LastRedirectHints.UserMac
+    } elseif (-not [string]::IsNullOrWhiteSpace($ethMac)) {
+        $ethMac
+    } else {
+        '000000000000'
+    }
+    $vlanVal = if (-not [string]::IsNullOrWhiteSpace($script:LastRedirectHints.Vlan)) { $script:LastRedirectHints.Vlan } else { '0' }
+
     $lastReply = $null
+    $usedAc = ''
     try {
         foreach ($acIp in $acCandidates) {
-            $macVal = if (-not [string]::IsNullOrWhiteSpace($script:LastRedirectHints.UserMac)) { $script:LastRedirectHints.UserMac } else { '000000000000' }
-            $vlanVal = if (-not [string]::IsNullOrWhiteSpace($script:LastRedirectHints.Vlan)) { $script:LastRedirectHints.Vlan } else { '0' }
+            $usedAc = $acIp
             $loginData = [ordered]@{
                 login_method    = [string]$rt.LoginMethod
                 is_base64encode = [string]$rt.NoFilterBase64
@@ -522,15 +570,44 @@ function Submit-CampusPortalLogin([string]$AccountName, [string]$PlainPassword, 
                 $loginData.Clear()
             }
             if ($null -eq $lastReply) { continue }
+            if ("$($lastReply.result)" -eq '1' -or "$($lastReply.result)" -eq 'ok') { break }
             $rc = [string]$lastReply.ret_code
-            if ($rc -notin @('5', '6', '998')) { break }
+            if ($rc -eq '2') { break }
+            $msgText = [string]$lastReply.msg
+            if ($rc -eq '1' -and $msgText -match '密码|账号|用户|不存在|欠费|停机|锁定|上限|时段') { break }
         }
         return [pscustomobject]@{
-            Reply = $lastReply
-            Port  = $rt.EpHttpPort
+            Reply      = $lastReply
+            Port       = $rt.EpHttpPort
+            PortalHost = $rt.PortalHost
+            AcIp       = $usedAc
         }
     } finally {
         $wireAccount = $null; $encodedAcc = $null; $encodedPwd = $null; $PlainPassword = $null
+    }
+}
+
+function Invoke-CaptiveRedirectCapture([int]$MaxTimeSec = 3) {
+    # Probe direct IPv4 HTTP without DNS dependency so BRAS returns real-time portal URL & wlanacip even when offline DNS is blocked
+    foreach ($probeUrl in @('http://119.29.29.29/', 'http://223.5.5.5/', 'http://www.msftconnecttest.com/connecttest.txt')) {
+        $cts = New-Object Threading.CancellationTokenSource([TimeSpan]::FromSeconds($MaxTimeSec))
+        $resp = $null
+        try {
+            $resp = $client.GetAsync($probeUrl, $cts.Token).GetAwaiter().GetResult()
+            if ($null -ne $resp.Headers.Location) {
+                $loc = $resp.Headers.Location.ToString()
+                Update-RedirectHintsFromText $loc
+                if ($loc -match 'wlanacip=|a\d+\.htm|eportal') { break }
+            }
+            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if (-not [string]::IsNullOrWhiteSpace($body)) {
+                Update-RedirectHintsFromText $body
+                if ($body -match 'wlanacip=|a\d+\.htm|eportal') { break }
+            }
+        } catch {} finally {
+            if ($null -ne $resp) { $resp.Dispose() }
+            $cts.Dispose()
+        }
     }
 }
 
@@ -587,7 +664,7 @@ function Get-CampusEthernetIps {
         Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -eq 'Ethernet' } |
         ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
         ForEach-Object { $_.Address.ToString() } |
-        Where-Object { $_ -match '^172\.19\.\d{1,3}\.\d{1,3}$' })
+        Where-Object { $_ -match '^(?:172\.(?:1[6-9]|2\d|3[01])|10\.\d{1,3})\.\d{1,3}\.\d{1,3}$' })
 }
 
 function Get-Status([int]$MaxTimeSec = 4) {
@@ -595,14 +672,46 @@ function Get-Status([int]$MaxTimeSec = 4) {
     if ($probe.Online) {
         return [pscustomobject]@{ result = 1; v46ip = ''; latencyMs = $probe.LatencyMs }
     }
-    $s = Get-PortalJson "$Base/drcom/chkstatus?callback=campus"
-    if ($null -ne $s.ss4 -and "$($s.ss4)" -notmatch '^0+$' -and "$($s.ss4)".Length -eq 12) {
-        $script:LastRedirectHints.UserMac = ([string]$s.ss4).ToLowerInvariant()
+    # Capture live BRAS captive-portal redirect (portal host, wlanuserip, wlanacip=172.16.253.1) even if DNS is blocked
+    Invoke-CaptiveRedirectCapture -MaxTimeSec 2
+
+    $observedIp = ''
+    try {
+        $s = Get-PortalJson "$($script:DynamicBase)/drcom/chkstatus?callback=campus"
+        if ($null -ne $s.ss4 -and "$($s.ss4)" -notmatch '^0+$' -and "$($s.ss4)".Length -eq 12) {
+            $script:LastRedirectHints.UserMac = ([string]$s.ss4).ToLowerInvariant()
+        }
+        if ($null -ne $s.vid -and "$($s.vid)" -match '^\d+$') {
+            $script:LastRedirectHints.Vlan = [string]$s.vid
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$s.v46ip)) {
+            $observedIp = [string]$s.v46ip
+        }
+    } catch {}
+
+    if ([string]::IsNullOrWhiteSpace($observedIp) -and (-not [string]::IsNullOrWhiteSpace($script:LastRedirectHints.UserIp))) {
+        $observedIp = $script:LastRedirectHints.UserIp
     }
-    if ($null -ne $s.vid -and "$($s.vid)" -match '^\d+$') {
-        $script:LastRedirectHints.Vlan = [string]$s.vid
+    if ([string]::IsNullOrWhiteSpace($observedIp)) {
+        $ethIps = @(Get-CampusEthernetIps)
+        if ($ethIps.Count -gt 0) {
+            # Verify portal port is reachable before returning local Ethernet IP
+            $jsMeta = Get-PortalJsMetadata -ForceRefresh $false
+            $tcp = New-Object Net.Sockets.TcpClient
+            try {
+                $ar = $tcp.BeginConnect($jsMeta.PortalHost, $jsMeta.EpHttpPort, $null, $null)
+                if ($ar.AsyncWaitHandle.WaitOne(2000, $false) -and $tcp.Connected) {
+                    $observedIp = $ethIps[0]
+                }
+            } catch {} finally {
+                $tcp.Close()
+            }
+        }
     }
-    return [pscustomobject]@{ result = 0; v46ip = [string]$s.v46ip; latencyMs = -1 }
+    if ([string]::IsNullOrWhiteSpace($observedIp)) {
+        throw 'Campus portal unreachable'
+    }
+    return [pscustomobject]@{ result = 0; v46ip = $observedIp; latencyMs = -1 }
 }
 
 function Test-NamedMutexHeld([string]$Name) {
@@ -763,9 +872,13 @@ function Parse-LogEntry([string]$Line) {
         '^\[NET\]\s*Offline detected; portal_ip=([^\s.]+)\.$' {
             return [pscustomobject]@{ Category = 'Reconnect'; Kind = 'warn'; Text = "$ts  [断网检测] 检测到外网断开（待认证 IP：$($Matches[1])），准备自动登录" }
         }
-        '^\[AUTH\]\s*Submitting login \(account=([^,]+),\s*ip=([^,)]+)(?:,\s*port=(\d+))?\)\.$' {
+        '^\[SYS\]\s*Script updated on disk; hot-reloading worker\.$' {
+            return [pscustomobject]@{ Category = 'System'; Kind = 'upd'; Text = "$ts  [热重载] 检测到脚本文件已更新，后台守护自动热切换至新版本" }
+        }
+        '^\[AUTH\]\s*Submitting login \(account=([^,]+),\s*ip=([^,)]+)(?:,\s*port=(\d+))?(?:,\s*ac=([^)]*))?\)\.$' {
             $pTxt = if ($Matches[3]) { " | 端口：$($Matches[3])" } else { '' }
-            return [pscustomobject]@{ Category = 'Reconnect'; Kind = 'auth'; Text = "$ts  [发起重连] 正在提交认证（账号：$($Matches[1]) | IP：$($Matches[2])$pTxt）" }
+            $acTxt = if ($Matches[4]) { " | AC：$($Matches[4])" } else { '' }
+            return [pscustomobject]@{ Category = 'Reconnect'; Kind = 'auth'; Text = "$ts  [发起重连] 正在提交认证（账号：$($Matches[1]) | IP：$($Matches[2])$pTxt$acTxt）" }
         }
         '^Login verified: online(?:\s*\(ip=([^,]+),\s*port=(\d+),\s*elapsed=([^)]+)\)|\s*\(ip=([^,]+),\s*elapsed=([^)]+)\))?\.$' {
             $detail = ''
@@ -899,11 +1012,15 @@ if ($Mode -eq 'Run') {
         if (-not (Test-Path -LiteralPath $CredentialFile)) { exit }
 
         Set-Content -LiteralPath $WorkerVersionFile -Value $ScriptVersion -Encoding Ascii
+        $selfScriptPath = if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) { $PSCommandPath } else { Join-Path $DataDir 'campus-autologin.ps1' }
+        $selfScriptWriteUtc = (Get-Item -LiteralPath $selfScriptPath).LastWriteTimeUtc
+        $reloadSuccessor = $false
+
         $cfg = Get-AppConfig
         $intervalSec = $cfg.CheckIntervalSec
         $autoTag = if ($cfg.StartupInstalled) { 'on' } else { 'off' }
         $initMeta = Get-PortalJsMetadata -ForceRefresh $true
-        Write-Status "[SYS] Worker started (interval=${intervalSec}s, autostart=$autoTag, portal=${BaseHost}:$($initMeta.EpHttpPort), ver=$ScriptVersion)."
+        Write-Status "[SYS] Worker started (interval=${intervalSec}s, autostart=$autoTag, portal=$($initMeta.PortalHost):$($initMeta.EpHttpPort), ver=$ScriptVersion)."
 
         $startedAt = [DateTime]::Now
         $sessionReconnects = 0
@@ -919,6 +1036,16 @@ if ($Mode -eq 'Run') {
         while (-not (Test-Path -LiteralPath $StopFile)) {
             try {
                 if (-not (Test-Path -LiteralPath $CredentialFile)) { break }
+
+                # Automatic self-hot-reload whenever campus-autologin.ps1 is updated on disk (prevents stale in-memory daemon!)
+                if (Test-Path -LiteralPath $selfScriptPath) {
+                    $curScriptUtc = (Get-Item -LiteralPath $selfScriptPath).LastWriteTimeUtc
+                    if ($curScriptUtc -ne $selfScriptWriteUtc) {
+                        Write-Status '[SYS] Script updated on disk; hot-reloading worker.'
+                        $reloadSuccessor = $true
+                        break
+                    }
+                }
 
                 if (Test-Path -LiteralPath $ConfigFile) {
                     $curCfgVer = (Get-Item -LiteralPath $ConfigFile).LastWriteTimeUtc
@@ -955,7 +1082,7 @@ if ($Mode -eq 'Run') {
 
                 if ($status.result -eq 1) {
                     if ($lastState -ne 'online') {
-                        $ethIps = Get-CampusEthernetIps
+                        $ethIps = @(Get-CampusEthernetIps)
                         $ipTag = if ($ethIps.Count -gt 0) { $ethIps[0] } else { 'non-campus' }
                         Write-Status "[NET] Online (ip=$ipTag, latency=$($status.latencyMs)ms)."
                     }
@@ -983,7 +1110,7 @@ if ($Mode -eq 'Run') {
                         $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -eq 'Ethernet' -and
                         @($_.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.ToString() -eq $ip }).Count -gt 0
                     })
-                    if ($ip -notmatch '^172\.19\.\d{1,3}\.\d{1,3}$' -or $ethernet.Count -eq 0) {
+                    if ($ip -notmatch '^(?:172\.(?:1[6-9]|2\d|3[01])|10\.\d{1,3})\.\d{1,3}\.\d{1,3}$' -or $ethernet.Count -eq 0) {
                         throw 'Not on configured wired campus network'
                     }
                     if ($lastState -ne 'reconnecting') {
@@ -998,7 +1125,8 @@ if ($Mode -eq 'Run') {
                     $maskedAcc = Format-MaskAccount $accPlain
 
                     $curMeta = Get-PortalJsMetadata -ForceRefresh ($failures -gt 0)
-                    Write-Status "[AUTH] Submitting login (account=$maskedAcc, ip=$ip, port=$($curMeta.EpHttpPort))."
+                    $effHintAc = if (-not [string]::IsNullOrWhiteSpace($script:LastRedirectHints.AcIp)) { $script:LastRedirectHints.AcIp } else { $DefaultAcIp }
+                    Write-Status "[AUTH] Submitting login (account=$maskedAcc, ip=$ip, port=$($curMeta.EpHttpPort), ac=$effHintAc)."
 
                     $submitResult = $null
                     try {
@@ -1031,8 +1159,8 @@ if ($Mode -eq 'Run') {
                 }
             } catch {
                 if ($lastState -ne 'unavailable') {
-                    $ethNow = Get-CampusEthernetIps
-                    $why = if ($ethNow.Count -eq 0) { '未检测到 172.19.* 有线网卡连接' } else { '认证服务暂不可达' }
+                    $ethNow = @(Get-CampusEthernetIps)
+                    $why = if ($ethNow.Count -eq 0) { '未检测到有线校园网卡连接' } else { '认证服务暂不可达' }
                     Write-Status "[NET] Portal/network unavailable; waiting ($why)."
                 }
                 $lastState = 'unavailable'
@@ -1044,7 +1172,9 @@ if ($Mode -eq 'Run') {
                 Start-Sleep -Seconds 1
             }
         }
-        Write-Status '[SYS] Worker stopped.'
+        if (-not $reloadSuccessor) {
+            Write-Status '[SYS] Worker stopped.'
+        }
     } finally {
         if ($hasHandle) {
             if (Test-Path -LiteralPath $WorkerVersionFile) { Remove-Item -LiteralPath $WorkerVersionFile -Force -ErrorAction SilentlyContinue }
@@ -1052,6 +1182,9 @@ if ($Mode -eq 'Run') {
         }
         $mutex.Dispose()
         $client.Dispose()
+        if ($reloadSuccessor -and (-not (Test-Path -LiteralPath $StopFile))) {
+            Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode Run' -f $selfScriptPath)
+        }
     }
     exit
 }
@@ -1408,17 +1541,17 @@ function Show-StatusWindow {
                 $script:isOnlineNow = $true
                 $lblNet.Text = "外网状态：已联网（IPv4 正常，探测延迟 $($s.latencyMs)ms）"
                 $lblNet.ForeColor = [Drawing.Color]::FromArgb(20, 120, 40)
-                $ethIps = Get-CampusEthernetIps
+                $ethIps = @(Get-CampusEthernetIps)
                 if ($ethIps.Count -gt 0) {
-                    $lblCampus.Text = "校园网络：已连接安大有线网（IP：$($ethIps -join ', ')  |  认证端口：$($jsMeta.EpHttpPort)）"
+                    $lblCampus.Text = "校园网络：已连接有线校园网（IP：$($ethIps -join ', ')  |  认证端：$($jsMeta.PortalHost):$($jsMeta.EpHttpPort)）"
                 } else {
-                    $lblCampus.Text = '校园网络：外网已通（当前非 172.19.* 有线网段）'
+                    $lblCampus.Text = '校园网络：外网已通（当前非校园有线网段）'
                 }
             } else {
                 $script:isOnlineNow = $false
                 $lblNet.Text = '外网状态：未联网（待登录或认证已过期）'
                 $lblNet.ForeColor = [Drawing.Color]::FromArgb(180, 40, 40)
-                $lblCampus.Text = "校园网络：已到达校园网认证端（识别 IP：$($s.v46ip)  |  认证端口：$($jsMeta.EpHttpPort)）"
+                $lblCampus.Text = "校园网络：已到达认证端 $($jsMeta.PortalHost):$($jsMeta.EpHttpPort)（识别 IP：$($s.v46ip)）"
             }
         } catch {
             $script:isOnlineNow = $false
